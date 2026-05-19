@@ -25,7 +25,7 @@ def generate_launch_description():
             output='screen',
             remappings=[
                 ('/drone1/odom', '/odom'),      # Remapeo al tópico del dron real
-                ('/drone_pose', '/drone/pose')   # Remapeo al tópico del OptiTrack real
+                ('/drone_pose', '/optitrack/rigid_body'),   # Remapeo al tópico del OptiTrack real
             ],
             parameters=[{'use_sim_time': False}]
         ),

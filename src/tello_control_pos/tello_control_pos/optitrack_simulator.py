@@ -27,6 +27,12 @@ class OptitrackSimulator(Node):
         # Latencia configurada en segundos
         self.declare_parameter('latency_sec', 0.1)
         self.latency_sec = self.get_parameter('latency_sec').get_parameter_value().double_value
+
+        # Si True, copia la orientacion real del odom (util para simular un
+        # OptiTrack que reporta pose completa); si False (default), publica
+        # orientacion identidad como antes.
+        self.declare_parameter('publish_orientation', False)
+        self.publish_orientation = self.get_parameter('publish_orientation').get_parameter_value().bool_value
         
         # Buffer circular para guardar mensajes con su tiempo de recepción
         # Cada elemento será una tupla: (tiempo_recepcion_segundos, mensaje_Odometry)
@@ -64,11 +70,13 @@ class OptitrackSimulator(Node):
             pose_stamped.pose.position.y = msg_to_publish.pose.pose.position.y
             pose_stamped.pose.position.z = msg_to_publish.pose.pose.position.z
             
-            # Orientación (no se usa, establecer a identidad)
-            pose_stamped.pose.orientation.x = 0.0
-            pose_stamped.pose.orientation.y = 0.0
-            pose_stamped.pose.orientation.z = 0.0
-            pose_stamped.pose.orientation.w = 1.0
+            if self.publish_orientation:
+                pose_stamped.pose.orientation = msg_to_publish.pose.pose.orientation
+            else:
+                pose_stamped.pose.orientation.x = 0.0
+                pose_stamped.pose.orientation.y = 0.0
+                pose_stamped.pose.orientation.z = 0.0
+                pose_stamped.pose.orientation.w = 1.0
             
             self.opti_pub.publish(pose_stamped)
 

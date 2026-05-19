@@ -30,6 +30,7 @@ setup(
         'console_scripts': [
             'position_controller = tello_control_pos.controller:main',
             'pose_fuser = tello_control_pos.pose_fuser:main',
+            'pose_fuser_optitrack = tello_control_pos.pose_fuser_optitrack:main',
             'plotter = tello_control_pos.plotter:main',
             'optitrack_simulator = tello_control_pos.optitrack_simulator:main',
             'drift_simulator = tello_control_pos.drift_simulator:main',

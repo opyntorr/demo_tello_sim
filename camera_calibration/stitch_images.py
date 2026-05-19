@@ -41,8 +41,8 @@ DEFAULT_CALIB = os.path.join(SCRIPT_DIR, "calibration_output", "tello_calibratio
 DEFAULT_OUTPUT_DIR = os.path.join(SCRIPT_DIR, "stitching_output")
 
 # SIFT / matching
-DEFAULT_RATIO = 0.70        # Lowe's ratio test threshold
-DEFAULT_MIN_MATCHES = 12    # minimo de inliers tras RANSAC para aceptar un par
+DEFAULT_RATIO = 0.85        # Más permisivo para simulación
+DEFAULT_MIN_MATCHES = 4     # Mínimo matemático para homografía
 DEFAULT_RANSAC_THRESH = 5.0 # px de reproyeccion para RANSAC
 
 
@@ -71,8 +71,8 @@ def undistort(img, K, D, alpha=0.0):
 # 2. Deteccion de features
 # ---------------------------------------------------------------------------
 def detect_features(img, mask=None):
-    """Detecta keypoints y descriptores SIFT en la imagen."""
-    sift = cv2.SIFT_create(nfeatures=0, contrastThreshold=0.03, edgeThreshold=15)
+    """Detecta keypoints y descriptores SIFT. Umbral de contraste muy bajo para simulación."""
+    sift = cv2.SIFT_create(nfeatures=0, contrastThreshold=0.005, edgeThreshold=20)
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if len(img.shape) == 3 else img
     kps, descs = sift.detectAndCompute(gray, mask)
     return kps, descs

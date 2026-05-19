@@ -55,13 +55,30 @@ class TelloPositionController(Node):
         # Zona de vuelo segura
         self.limit_xy = 2.0
         self.limit_z_min = 0.4
-        self.limit_z_max = 2.5
+        self.limit_z_max = 3.5
 
         self.in_safety_mode = False
         
         # Escala de velocidad (1.0 para Gazebo, 100.0 para Tello real)
         self.declare_parameter('velocity_scale', 1.0)
         self.vel_scale = self.get_parameter('velocity_scale').get_parameter_value().double_value
+
+        # Control de yaw (opcional). Captura el yaw inicial al arrancar el nodo
+        # y lo mantiene constante durante toda la mision.
+        self.declare_parameter('enable_yaw_control', False)
+        self.declare_parameter('kp_yaw', 1.5)
+        self.declare_parameter('kd_yaw', 0.15)
+        self.declare_parameter('max_yaw_rate', 0.8)         # rad/s (antes de vel_scale)
+        self.declare_parameter('yaw_ref_deg', float('nan')) # NaN => capturar al arranque
+        self.enable_yaw = self.get_parameter('enable_yaw_control').get_parameter_value().bool_value
+        self.kp_yaw = self.get_parameter('kp_yaw').get_parameter_value().double_value
+        self.kd_yaw = self.get_parameter('kd_yaw').get_parameter_value().double_value
+        self.max_yaw_rate = self.get_parameter('max_yaw_rate').get_parameter_value().double_value
+        yref = self.get_parameter('yaw_ref_deg').get_parameter_value().double_value
+        self.yaw_ref = None if math.isnan(yref) else math.radians(yref)
+        self.prev_yaw_err = 0.0
+        self.filtered_dyaw = 0.0
+        self._dbg_yaw_pub = self.create_publisher(Vector3Stamped, '/debug/ctrl/yaw', 10)
         
         # Memoria de estado para derivadas e integrales
         self.prev_error_x = 0.0
@@ -128,11 +145,18 @@ class TelloPositionController(Node):
                 f"— ajustado a ({x:.2f}, {y:.2f}, {z:.2f})"
             )
 
+        # Solo loggear cuando el objetivo realmente cambia
+        changed = (self.target_x is None or
+                   abs(x - self.target_x) > 0.01 or
+                   abs(y - self.target_y) > 0.01 or
+                   abs(z - self.target_z) > 0.01)
+
         self.target_x = x
         self.target_y = y
         self.target_z = z
         self.target_received = True
-        self.get_logger().info(f"Nuevo objetivo: X={self.target_x:.2f}, Y={self.target_y:.2f}, Z={self.target_z:.2f}")
+        if changed:
+            self.get_logger().info(f"Nuevo objetivo: X={self.target_x:.2f}, Y={self.target_y:.2f}, Z={self.target_z:.2f}")
         
     def control_loop(self):
         if not self.active or self.current_pose is None:
@@ -230,11 +254,12 @@ class TelloPositionController(Node):
             raw_dy = (error_y - self.prev_error_y) / dt
             raw_dz = (error_z - self.prev_error_z) / dt
 
-            # Suavizar derivada (EMA) — alpha bajo para absorber spikes de sensores reales
-            alpha_d = 0.2
-            self.filtered_dx = (alpha_d * raw_dx) + ((1.0 - alpha_d) * self.filtered_dx)
-            self.filtered_dy = (alpha_d * raw_dy) + ((1.0 - alpha_d) * self.filtered_dy)
-            self.filtered_dz = (alpha_d * raw_dz) + ((1.0 - alpha_d) * self.filtered_dz)
+            # Suavizar derivada (EMA) — alpha_z más bajo para mayor suavizado en Z
+            alpha_d_xy = 0.2
+            alpha_d_z = 0.05
+            self.filtered_dx = (alpha_d_xy * raw_dx) + ((1.0 - alpha_d_xy) * self.filtered_dx)
+            self.filtered_dy = (alpha_d_xy * raw_dy) + ((1.0 - alpha_d_xy) * self.filtered_dy)
+            self.filtered_dz = (alpha_d_z  * raw_dz) + ((1.0 - alpha_d_z)  * self.filtered_dz)
 
             # 4. Términos PID separados para diagnóstico
             p_x = self.kp * error_x
@@ -272,17 +297,43 @@ class TelloPositionController(Node):
             self.integral_y = 0.0
             self.integral_z = 0.0
             self.get_logger().info("Posición objetivo alcanzada de forma estable", throttle_duration_sec=2.0)
-            
+
+        # --- Control de yaw (opcional, independiente de la distancia XYZ) ---
+        yaw_err = 0.0
+        yaw_cmd = 0.0
+        if self.enable_yaw:
+            q = self.current_orientation
+            siny_cosp = 2.0 * (q.w * q.z + q.x * q.y)
+            cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
+            yaw_now = math.atan2(siny_cosp, cosy_cosp)
+
+            if self.yaw_ref is None:
+                self.yaw_ref = yaw_now
+                self.get_logger().info(
+                    f"Yaw de referencia capturado: {math.degrees(self.yaw_ref):.1f} deg"
+                )
+
+            yaw_err = math.atan2(math.sin(self.yaw_ref - yaw_now),
+                                 math.cos(self.yaw_ref - yaw_now))
+            raw_dyaw = (yaw_err - self.prev_yaw_err) / dt if dt > 0 else 0.0
+            alpha_yaw = 0.2
+            self.filtered_dyaw = (alpha_yaw * raw_dyaw) + ((1.0 - alpha_yaw) * self.filtered_dyaw)
+            yaw_cmd = self.kp_yaw * yaw_err + self.kd_yaw * self.filtered_dyaw
+            yaw_cmd = max(min(yaw_cmd, self.max_yaw_rate), -self.max_yaw_rate)
+            twist.angular.z = yaw_cmd
+            self.prev_yaw_err = yaw_err
+
         # Guardar estado para la siguiente iteración
         self.prev_error_x = error_x
         self.prev_error_y = error_y
         self.prev_error_z = error_z
         self.last_time = current_time
-            
+
         # Escalar velocidades para el driver si es necesario
         twist.linear.x *= self.vel_scale
         twist.linear.y *= self.vel_scale
         twist.linear.z *= self.vel_scale
+        twist.angular.z *= self.vel_scale
 
         # Publicar el comando de velocidad
         self.cmd_vel_pub.publish(twist)
@@ -312,6 +363,16 @@ class TelloPositionController(Node):
         dt_msg = Float64()
         dt_msg.data = dt
         self._dbg_dt_pub.publish(dt_msg)
+
+        if self.enable_yaw:
+            # x=err, y=cmd, z=ref (todos en rad)
+            self._pub_v3(
+                self._dbg_yaw_pub,
+                yaw_err,
+                yaw_cmd / max(self.vel_scale, 1.0),
+                self.yaw_ref if self.yaw_ref is not None else 0.0,
+                now_stamp,
+            )
 
         # --- Logs de texto (throttled 1 s) ---
         self.get_logger().info(
