@@ -281,7 +281,15 @@ class TelloPlotter(Node):
                 pass
 
     def exportar_datos(self):
-        dir_path = "/ros2_ws/src/tello_control_pos/tello_control_pos/"
+        from ament_index_python.packages import get_package_share_directory
+        from pathlib import Path
+        try:
+            ws_root = Path(get_package_share_directory('tello_control_pos')).parents[3]
+            # La ruta real del paquete donde queremos guardar
+            dir_path = str(ws_root / 'src' / 'demo_tello_sim' / 'src' / 'tello_control_pos' / 'tello_control_pos')
+        except Exception:
+            dir_path = os.path.join(os.getcwd(), 'tello_control_pos_output')
+
         if not os.path.exists(dir_path):
             os.makedirs(dir_path, exist_ok=True)
             
