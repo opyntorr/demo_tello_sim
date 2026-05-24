@@ -2,7 +2,7 @@ import rclpy
 from rclpy.node import Node
 from geometry_msgs.msg import Twist, Point, Quaternion, Vector3Stamped
 from nav_msgs.msg import Odometry
-from std_msgs.msg import Empty, Float64
+from std_msgs.msg import Empty, Float64, String
 import math
 from rclpy.signals import SignalHandlerOptions
 
@@ -13,6 +13,7 @@ class TelloPositionController(Node):
         # Publicadores y Suscriptores
         self.cmd_vel_pub = self.create_publisher(Twist, '/drone1/cmd_vel', 10)
         self.odom_sub = self.create_subscription(Odometry, '/odometry/filtered', self.odom_callback, 10)
+        self.source_sub = self.create_subscription(String, '/odometry/source', self._source_callback, 10)
         self.target_sub = self.create_subscription(Point, '/drone1/target_position', self.target_callback, 10)
         self.land_sub = self.create_subscription(Empty, '/land', self._safety_stop, 1)
         self.emergency_sub = self.create_subscription(Empty, '/emergency', self._safety_stop, 1)
@@ -51,6 +52,36 @@ class TelloPositionController(Node):
         self.max_vel_safety = 1.0   # Techo de velocidad en modo seguridad
         self.safety_gain = 2.0      # Cuánto crece la velocidad por metro² fuera del límite
         self.max_integral = 1.0     # Límite de acumulación
+
+        # --- Modo degradado cuando /odometry/source != optitrack/blending ---
+        # Cuando OptiTrack cae, la pose proviene del odom + offset (drift acumulado).
+        # Bajamos techo de velocidad, anulamos I y suavizamos P para no amplificar
+        # el error contra una pose imprecisa.
+        self.declare_parameter('safe_max_vel', 0.30)
+        self.declare_parameter('safe_kp_scale', 0.70)
+        self.declare_parameter('safe_ki_scale', 0.0)
+        self.declare_parameter('safe_kd_scale', 1.0)
+        self.declare_parameter('max_pose_age_sec', 0.30)  # > => parar
+        self.safe_max_vel = self.get_parameter('safe_max_vel').get_parameter_value().double_value
+        self.safe_kp_scale = self.get_parameter('safe_kp_scale').get_parameter_value().double_value
+        self.safe_ki_scale = self.get_parameter('safe_ki_scale').get_parameter_value().double_value
+        self.safe_kd_scale = self.get_parameter('safe_kd_scale').get_parameter_value().double_value
+        self.max_pose_age = self.get_parameter('max_pose_age_sec').get_parameter_value().double_value
+
+        # Fuentes "buenas" (control normal); 'extrapolation' tambien cuenta como
+        # buena porque la pose viene de la ultima opti + v*dt durante <150ms
+        # (no hay drift de odom). Solo degradar cuando caemos a odom_offset.
+        self._good_sources = ('optitrack', 'blending', 'extrapolation')
+        self._stop_sources = ('none',)
+        self.current_source = 'unknown'
+        self._degraded = False
+        # Histeresis: requerir que el "lado contrario" se sostenga por X seg
+        # antes de cambiar de modo. Evita flapping cuando la fuente publica
+        # lento (e.g. simulador a 20Hz) y alterna entre opti/extrap entre samples.
+        self.declare_parameter('degrade_hysteresis_sec', 0.20)
+        self.degrade_hysteresis = self.get_parameter('degrade_hysteresis_sec').get_parameter_value().double_value
+        self._last_good_source_time = 0.0
+        self._last_bad_source_time = 0.0
 
         # Zona de vuelo segura
         self.limit_xy = 2.0
@@ -132,8 +163,17 @@ class TelloPositionController(Node):
         self.current_pose = msg.pose.pose.position
         self.current_orientation = msg.pose.pose.orientation
         self._last_integrated_time = self.get_clock().now().nanoseconds / 1e9
-        
-        
+
+    def _source_callback(self, msg):
+        new_src = msg.data
+        if new_src != self.current_source:
+            self.get_logger().info(
+                f"[ctrl] Fuente de pose: {self.current_source} -> {new_src}",
+                throttle_duration_sec=1.0,
+            )
+            self.current_source = new_src
+
+
     def target_callback(self, msg):
         x = max(min(msg.x,  1.8), -1.8)
         y = max(min(msg.y,  1.8), -1.8)
@@ -161,9 +201,63 @@ class TelloPositionController(Node):
     def control_loop(self):
         if not self.active or self.current_pose is None:
             return
-            
+
         current_time = self.get_clock().now()
-            
+        now_sec = current_time.nanoseconds / 1e9
+
+        # --- Salvaguardia: si la fuente reporta "none" o la pose es vieja, parar ---
+        pose_age = now_sec - self._last_integrated_time if self._last_integrated_time > 0 else float('inf')
+        if self.current_source in self._stop_sources or pose_age > self.max_pose_age:
+            self.cmd_vel_pub.publish(Twist())
+            self.integral_x = 0.0
+            self.integral_y = 0.0
+            self.integral_z = 0.0
+            self.get_logger().warn(
+                f"[ctrl] PARADA: fuente={self.current_source}, "
+                f"edad_pose={pose_age:.2f}s — enviando cero",
+                throttle_duration_sec=0.5,
+            )
+            return
+
+        # --- Modo degradado con histeresis ---
+        # Marca cuando vimos por ultima vez cada lado y solo cambia de modo
+        # si el lado contrario se ha sostenido por degrade_hysteresis seg.
+        source_is_bad = (
+            self.current_source not in self._good_sources
+            and self.current_source != 'unknown'
+        )
+        if source_is_bad:
+            self._last_bad_source_time = now_sec
+        else:
+            self._last_good_source_time = now_sec
+
+        # Tiempo en el lado contrario al estado actual
+        if self._degraded:
+            time_in_other = now_sec - self._last_bad_source_time
+        else:
+            time_in_other = now_sec - self._last_good_source_time
+
+        if (not self._degraded
+                and source_is_bad
+                and time_in_other >= self.degrade_hysteresis):
+            self._degraded = True
+            self.integral_x = 0.0
+            self.integral_y = 0.0
+            self.integral_z = 0.0
+            self.get_logger().warn(
+                f"[ctrl] MODO DEGRADADO (fuente={self.current_source}): "
+                f"max_vel={self.safe_max_vel:.2f}, "
+                f"kp×{self.safe_kp_scale}, ki×{self.safe_ki_scale}, kd×{self.safe_kd_scale}"
+            )
+        elif (self._degraded
+                and not source_is_bad
+                and time_in_other >= self.degrade_hysteresis):
+            self._degraded = False
+            self.get_logger().info(
+                f"[ctrl] Pose restablecida (fuente={self.current_source}) — ganancias normales"
+            )
+        degraded = self._degraded
+
         # Seguridad: no controlar hasta que el dron haya superado la altura de despegue
         if not self.has_taken_off:
             if self.current_pose.z < 0.8:
@@ -197,6 +291,8 @@ class TelloPositionController(Node):
         overshoot = math.sqrt(overshoot_x**2 + overshoot_y**2 + overshoot_z**2)
 
         active_max_vel = min(self.max_vel + self.safety_gain * overshoot**2, self.max_vel_safety)
+        if degraded:
+            active_max_vel = min(active_max_vel, self.safe_max_vel)
 
         outside = overshoot > 0.0
         if outside:
@@ -241,13 +337,15 @@ class TelloPositionController(Node):
         if distance > 0.15:
 
             # 2. Calcular Integrales (I) y aplicar Anti-windup
-            self.integral_x += error_x * dt
-            self.integral_y += error_y * dt
-            self.integral_z += error_z * dt
+            # En modo degradado no acumulamos: la pose tiene drift y la I solo amplifica error
+            if not degraded:
+                self.integral_x += error_x * dt
+                self.integral_y += error_y * dt
+                self.integral_z += error_z * dt
 
-            self.integral_x = max(min(self.integral_x, self.max_integral), -self.max_integral)
-            self.integral_y = max(min(self.integral_y, self.max_integral), -self.max_integral)
-            self.integral_z = max(min(self.integral_z, self.max_integral), -self.max_integral)
+                self.integral_x = max(min(self.integral_x, self.max_integral), -self.max_integral)
+                self.integral_y = max(min(self.integral_y, self.max_integral), -self.max_integral)
+                self.integral_z = max(min(self.integral_z, self.max_integral), -self.max_integral)
 
             # 3. Calcular Derivadas (D)
             raw_dx = (error_x - self.prev_error_x) / dt
@@ -261,18 +359,22 @@ class TelloPositionController(Node):
             self.filtered_dy = (alpha_d_xy * raw_dy) + ((1.0 - alpha_d_xy) * self.filtered_dy)
             self.filtered_dz = (alpha_d_z  * raw_dz) + ((1.0 - alpha_d_z)  * self.filtered_dz)
 
-            # 4. Términos PID separados para diagnóstico
-            p_x = self.kp * error_x
-            p_y = self.kp * error_y
-            p_z = self.kp * error_z
+            # 4. Términos PID separados para diagnóstico (ganancias efectivas en modo degradado)
+            kp_eff = self.kp * (self.safe_kp_scale if degraded else 1.0)
+            ki_eff = self.ki * (self.safe_ki_scale if degraded else 1.0)
+            kd_eff = self.kd * (self.safe_kd_scale if degraded else 1.0)
 
-            i_x = self.ki * self.integral_x
-            i_y = self.ki * self.integral_y
-            i_z = self.ki * self.integral_z
+            p_x = kp_eff * error_x
+            p_y = kp_eff * error_y
+            p_z = kp_eff * error_z
 
-            d_x = self.kd * self.filtered_dx
-            d_y = self.kd * self.filtered_dy
-            d_z = self.kd * self.filtered_dz
+            i_x = ki_eff * self.integral_x
+            i_y = ki_eff * self.integral_y
+            i_z = ki_eff * self.integral_z
+
+            d_x = kd_eff * self.filtered_dx
+            d_y = kd_eff * self.filtered_dy
+            d_z = kd_eff * self.filtered_dz
 
             global_vel_x = p_x + i_x + d_x
             global_vel_y = p_y + i_y + d_y
