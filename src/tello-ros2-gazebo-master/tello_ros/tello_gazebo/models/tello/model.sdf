@@ -22,36 +22,17 @@
         </geometry>
       </collision>
 
-      <!-- Visuals from URDF -->
-      <visual name="body_white">
-        <pose>0 0 0.01 0 0 0</pose>
-        <geometry><box><size>0.07 0.02 0.02</size></box></geometry>
-        <material><ambient>0.9 0.9 0.9 1</ambient><diffuse>0.9 0.9 0.9 1</diffuse></material>
-      </visual>
-      <visual name="body_gray">
-        <pose>0 0 -0.01 0 0 0</pose>
-        <geometry><box><size>0.07 0.02 0.02</size></box></geometry>
-        <material><ambient>0.5 0.5 0.5 1</ambient><diffuse>0.5 0.5 0.5 1</diffuse></material>
-      </visual>
-      <visual name="prop_front_left">
-        <pose>0.05 0.05 0 0 0 0</pose>
-        <geometry><cylinder><radius>0.045</radius><length>0.01</length></cylinder></geometry>
-        <material><ambient>0.5 0.5 0.5 1</ambient><diffuse>0.5 0.5 0.5 1</diffuse></material>
-      </visual>
-      <visual name="prop_front_right">
-        <pose>0.05 -0.05 0 0 0 0</pose>
-        <geometry><cylinder><radius>0.045</radius><length>0.01</length></cylinder></geometry>
-        <material><ambient>0.5 0.5 0.5 1</ambient><diffuse>0.5 0.5 0.5 1</diffuse></material>
-      </visual>
-      <visual name="prop_back_left">
-        <pose>-0.05 0.05 0 0 0 0</pose>
-        <geometry><cylinder><radius>0.045</radius><length>0.01</length></cylinder></geometry>
-        <material><ambient>0.5 0.5 0.5 1</ambient><diffuse>0.5 0.5 0.5 1</diffuse></material>
-      </visual>
-      <visual name="prop_back_right">
-        <pose>-0.05 -0.05 0 0 0 0</pose>
-        <geometry><cylinder><radius>0.045</radius><length>0.01</length></cylinder></geometry>
-        <material><ambient>0.5 0.5 0.5 1</ambient><diffuse>0.5 0.5 0.5 1</diffuse></material>
+      <!-- Visual: mesh real del DJI Tello.
+           Fuente: bingyo/tello_ros_gazebo (tello_description/meshes/tello.dae), Apache-2.0.
+           El DAE está en metros, +X adelante, Z arriba (up_axis Z_UP + rotación de nodo),
+           por eso no necesita <scale> ni rpy. Material propio (gris oscuro) embebido.
+           Si en el sim apareciera tumbado, añadir aquí <pose>0 0 0 1.5708 0 0</pose>. -->
+      <visual name="body">
+        <geometry>
+          <mesh>
+            <uri>model://tello/meshes/tello.dae</uri>
+          </mesh>
+        </geometry>
       </visual>
 
       <!-- Camera Sensor (frontal original) -->
