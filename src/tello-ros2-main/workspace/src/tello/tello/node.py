@@ -64,6 +64,13 @@ class TelloNode():
         # Configure drone connection
         Tello.TELLO_IP = self.tello_ip
         Tello.RESPONSE_TIMEOUT = int(self.connect_timeout)
+        # Sin reintentos automáticos: reenviar 'takeoff' con el dron ya en el
+        # aire devuelve 'error' y retiene el socket de comandos ~20 s extra.
+        # La pérdida de respuesta se maneja con el fallback por TOF.
+        Tello.RETRY_COUNT = 1
+        # No esperar los 20 s por defecto: el Tello auto-aterriza tras 15 s sin
+        # comandos, así que el veredicto por TOF debe llegar antes de eso.
+        Tello.TAKEOFF_TIMEOUT = 10
 
         # Connect to drone
         self.node.get_logger().info('Tello: Connecting to drone')
@@ -389,15 +396,37 @@ class TelloNode():
         self._set_state('taking_off')
 
         def takeoff_worker():
+            ok = False
             with self._cmd_lock:
                 try:
                     self.tello.takeoff()
+                    ok = True
                 except Exception as e:
-                    self.node.get_logger().error(f'Tello: takeoff fallido: {e}')
+                    self.node.get_logger().warn(f'Tello: takeoff sin respuesta: {e}')
+                if ok:
+                    # Neutral rc clears any stale stick state before control starts
+                    try:
+                        self.tello.send_rc_control(0, 0, 0, 0)
+                    except Exception as e:
+                        self.node.get_logger().warn(f'Tello: rc neutro tras takeoff falló: {e}')
+            if not ok:
+                # El 'ok' del takeoff se pierde con WiFi flojo aunque el dron sí
+                # despegue. El TOF llega por el puerto de estado (independiente
+                # del socket de comandos): que decida él.
+                time.sleep(0.5)
+                try:
+                    height_cm = float(self.tello.get_distance_tof())
+                except Exception:
+                    height_cm = 0.0
+                if height_cm > 40.0:
+                    self.node.get_logger().warn(
+                        f'Tello: sin respuesta al takeoff pero TOF={height_cm:.0f} cm — en vuelo')
+                    ok = True
+                else:
+                    self.node.get_logger().error(
+                        f'Tello: takeoff fallido (TOF={height_cm:.0f} cm). Estado: ground')
                     self._set_state('ground')
                     return
-                # Neutral rc clears any stale stick state before control starts
-                self.tello.send_rc_control(0, 0, 0, 0)
             time.sleep(1.0)  # grace: let the firmware stabilize after takeoff
             # If /land arrived meanwhile (state 'landing'), do not enable control
             if self.flight_state == 'taking_off':
