@@ -2,9 +2,10 @@ import rclpy
 from rclpy.node import Node
 from geometry_msgs.msg import Twist, Point, Quaternion, Vector3Stamped
 from nav_msgs.msg import Odometry
-from std_msgs.msg import Empty, Float64
+from std_msgs.msg import Empty, Float64, String
 import math
 from rclpy.signals import SignalHandlerOptions
+from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
 
 class TelloPositionController(Node):
     def __init__(self):
@@ -28,13 +29,35 @@ class TelloPositionController(Node):
         self._dbg_dt_pub   = self.create_publisher(Float64,        '/debug/ctrl/dt',       10)
 
         self.active = True
-        
+
         # Posición objetivo inicializada en None (esperando comando)
         self.target_x = None
         self.target_y = None
         self.target_z = None
         self.target_received = False
         self.has_taken_off = False
+
+        # Gate explícito por estado de vuelo del driver (dron real).
+        # Por defecto desactivado: en simulación /flight_state no existe y el
+        # gate por altura (z > 0.8) sigue funcionando igual que siempre.
+        self.declare_parameter('use_flight_state', False)
+        self.use_flight_state = self.get_parameter('use_flight_state').get_parameter_value().bool_value
+        self.flight_state = 'unknown'
+        if self.use_flight_state:
+            latched = QoSProfile(
+                depth=1,
+                reliability=ReliabilityPolicy.RELIABLE,
+                durability=DurabilityPolicy.TRANSIENT_LOCAL,
+            )
+            self.flight_state_sub = self.create_subscription(
+                String, '/flight_state', self._flight_state_callback, latched)
+
+        # Frecuencia de publicación de cmd_vel (Hz). 0.0 = publicar en cada
+        # tick del lazo (comportamiento original / simulación). El Tello real
+        # tolera ~10-20 Hz de comandos rc; 100 Hz lo satura.
+        self.declare_parameter('cmd_pub_rate', 0.0)
+        self.cmd_pub_rate = self.get_parameter('cmd_pub_rate').get_parameter_value().double_value
+        self._last_cmd_pub_t = None
         
         # Ganancias del controlador PID (Configurables)
         self.declare_parameter('kp', 2.5)
@@ -105,6 +128,22 @@ class TelloPositionController(Node):
         msg.vector.z = float(z)
         pub.publish(msg)
 
+    def _flight_state_callback(self, msg):
+        """
+        Track the driver-reported flight state.
+
+        Control is only allowed while the state is ``flying``. When the
+        drone leaves that state (landing, emergency, ground) the controller
+        silences itself and sends one neutral Twist, mirroring
+        ``_safety_stop``.
+        """
+        prev = self.flight_state
+        self.flight_state = msg.data
+        if prev == 'flying' and msg.data != 'flying':
+            self.active = False
+            self.cmd_vel_pub.publish(Twist())
+            self.get_logger().warn(f"flight_state='{msg.data}' — controlador silenciado")
+
     def _safety_stop(self, msg):
         self.active = False
         self.cmd_vel_pub.publish(Twist())
@@ -147,6 +186,15 @@ class TelloPositionController(Node):
             
         current_time = self.get_clock().now()
             
+        # Seguridad: con dron real, esperar a que el driver confirme que el
+        # despegue terminó ('flying'). Mandar rc durante el takeoff desincroniza
+        # el firmware del Tello y deja de aceptar comandos.
+        if self.use_flight_state and self.flight_state != 'flying':
+            self.get_logger().info(
+                f"Esperando flight_state='flying' (actual: '{self.flight_state}')...",
+                throttle_duration_sec=2.0)
+            return
+
         # Seguridad: no controlar hasta que el dron haya superado la altura de despegue
         if not self.has_taken_off:
             if self.current_pose.z < 0.8:
@@ -297,8 +345,18 @@ class TelloPositionController(Node):
         twist.linear.y *= self.vel_scale
         twist.linear.z *= self.vel_scale
 
-        # Publicar el comando de velocidad
-        self.cmd_vel_pub.publish(twist)
+        # Publicar el comando de velocidad. Con cmd_pub_rate > 0 se limita la
+        # frecuencia hacia el driver (el PID sigue corriendo a 100 Hz; solo se
+        # reduce el ritmo de envío al Tello real).
+        publish_cmd = True
+        if self.cmd_pub_rate > 0.0:
+            now_s = current_time.nanoseconds / 1e9
+            if self._last_cmd_pub_t is not None and now_s - self._last_cmd_pub_t < 1.0 / self.cmd_pub_rate:
+                publish_cmd = False
+            else:
+                self._last_cmd_pub_t = now_s
+        if publish_cmd:
+            self.cmd_vel_pub.publish(twist)
 
         # --- Publicar diagnósticos (PlotJuggler) ---
         now_stamp = self.get_clock().now().to_msg()
