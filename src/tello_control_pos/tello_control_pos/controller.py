@@ -53,7 +53,8 @@ class TelloPositionController(Node):
         # Zona de vuelo segura
         self.limit_xy = 2.0
         self.limit_z_min = 0.4
-        self.limit_z_max = 2.2
+        self.limit_z_max = 2.4
+        self.safety_margin = 0.3    # el retorno apunta este margen DENTRO de la zona
 
         self.in_safety_mode = False
         
@@ -126,6 +127,14 @@ class TelloPositionController(Node):
                 f"— ajustado a ({x:.2f}, {y:.2f}, {z:.2f})"
             )
 
+        # Reset integral si el target cambió significativamente (evita overshoot por windup)
+        if self.target_x is not None and self.target_y is not None and self.target_z is not None:
+            if abs(x - self.target_x) > 0.3 or abs(y - self.target_y) > 0.3 or abs(z - self.target_z) > 0.3:
+                self.integral_x = 0.0
+                self.integral_y = 0.0
+                self.integral_z = 0.0
+                self.get_logger().info("Target cambió >0.3m — integrales reseteadas")
+
         self.target_x = x
         self.target_y = y
         self.target_z = z
@@ -150,7 +159,7 @@ class TelloPositionController(Node):
         if not self.target_received:
             self.target_x = self.current_pose.x
             self.target_y = self.current_pose.y
-            self.target_z = 2.5
+            self.target_z = 2.2
             self.target_received = True
             self.get_logger().info(f"¡Hover automático activado tras deriva! Anclando a: X={self.target_x:.2f}, Y={self.target_y:.2f}, Z={self.target_z:.2f}")
             
@@ -184,9 +193,13 @@ class TelloPositionController(Node):
                     f"exceso={overshoot:.2f}m — retorno cuadrático activado",
                     throttle_duration_sec=0.5
                 )
-            target_x = max(min(p.x,  self.limit_xy),   -self.limit_xy)
-            target_y = max(min(p.y,  self.limit_xy),   -self.limit_xy)
-            target_z = max(min(p.z,  self.limit_z_max), self.limit_z_min)
+            # Punto de retorno con margen hacia ADENTRO de la zona: si se recorta
+            # justo a la frontera, el error queda dentro del deadband de paro y el
+            # dron se queda atascado fuera mandando velocidad cero.
+            m = self.safety_margin
+            target_x = max(min(p.x,  self.limit_xy - m),   -self.limit_xy + m)
+            target_y = max(min(p.y,  self.limit_xy - m),   -self.limit_xy + m)
+            target_z = max(min(p.z,  self.limit_z_max - m), self.limit_z_min + m)
         else:
             if self.in_safety_mode:
                 self.in_safety_mode = False
@@ -211,8 +224,9 @@ class TelloPositionController(Node):
 
         twist = Twist()
 
-        # Tolerancia para detenerse (15 cm para evitar salir y entrar por ruido)
-        if distance > 0.15:
+        # Tolerancia para detenerse (15 cm para evitar salir y entrar por ruido).
+        # En modo seguridad NO aplica: fuera de la zona siempre se comanda el retorno.
+        if distance > 0.15 or outside:
 
             # 2. Calcular Integrales (I) y aplicar Anti-windup
             self.integral_x += error_x * dt
@@ -229,8 +243,8 @@ class TelloPositionController(Node):
             raw_dz = (error_z - self.prev_error_z) / dt
 
             # Suavizar derivada (EMA) — alpha bajo para absorber spikes de sensores reales
-            alpha_d = 0.2;
-            alpha_dz = 0;
+            alpha_d = 0.2
+            alpha_dz = 0.05
             self.filtered_dx = (alpha_d * raw_dx) + ((1.0 - alpha_d) * self.filtered_dx)
             self.filtered_dy = (alpha_d * raw_dy) + ((1.0 - alpha_d) * self.filtered_dy)
             self.filtered_dz = (alpha_dz * raw_dz) + ((1.0 - alpha_dz) * self.filtered_dz)
