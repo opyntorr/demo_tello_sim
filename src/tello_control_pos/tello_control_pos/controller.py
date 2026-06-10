@@ -80,7 +80,10 @@ class TelloPositionController(Node):
         self.safety_margin = 0.3    # el retorno apunta este margen DENTRO de la zona
 
         self.in_safety_mode = False
-        
+        self.pose_stale = False
+        # Edad máxima de /odometry/filtered antes de dejar de comandar a ciegas
+        self.pose_stale_timeout = 0.5
+
         # Escala de velocidad (1.0 para Gazebo, 100.0 para Tello real)
         self.declare_parameter('velocity_scale', 1.0)
         self.vel_scale = self.get_parameter('velocity_scale').get_parameter_value().double_value
@@ -185,7 +188,25 @@ class TelloPositionController(Node):
             return
             
         current_time = self.get_clock().now()
-            
+
+        # Failsafe: pose congelada (OptiTrack caído) → no controlar a ciegas.
+        # Se manda rc neutro para que el Tello mantenga hover con su VIO
+        # interno en vez de seguir integrando un error sobre datos viejos.
+        now_s = current_time.nanoseconds / 1e9
+        if (self._last_integrated_time > 0.0
+                and now_s - self._last_integrated_time > self.pose_stale_timeout):
+            if not self.pose_stale:
+                self.pose_stale = True
+                self.get_logger().warn(
+                    "[ctrl] POSE CONGELADA — rc neutro hasta recuperar /odometry/filtered")
+            self.cmd_vel_pub.publish(Twist())
+            return
+        if self.pose_stale:
+            self.pose_stale = False
+            self.integral_x = self.integral_y = self.integral_z = 0.0
+            self.last_time = None
+            self.get_logger().info("[ctrl] Pose recuperada — control reanudado")
+
         # Seguridad: con dron real, esperar a que el driver confirme que el
         # despegue terminó ('flying'). Mandar rc durante el takeoff desincroniza
         # el firmware del Tello y deja de aceptar comandos.
@@ -195,13 +216,21 @@ class TelloPositionController(Node):
                 throttle_duration_sec=2.0)
             return
 
-        # Seguridad: no controlar hasta que el dron haya superado la altura de despegue
+        # Seguridad: no controlar hasta que el dron haya despegado.
+        # Con flight_state el driver ya confirmó el despegue ('flying' llega
+        # ~1 s tras el 'ok' del firmware) — esperar además z>0.8 dejaba al
+        # dron en hover sin rc >10 s (despega a ~0.7 m) y derivaba hasta
+        # chocar. Sin flight_state (sim) se mantiene el umbral de altura.
         if not self.has_taken_off:
-            if self.current_pose.z < 0.8:
+            if self.use_flight_state:
+                self.has_taken_off = True
+                self.get_logger().info("Driver confirma vuelo. Iniciando control de posicion.")
+            elif self.current_pose.z < 0.8:
                 self.get_logger().info("Esperando despegue (Z < 0.8m)...", throttle_duration_sec=2.0)
                 return
-            self.has_taken_off = True
-            self.get_logger().info("Despegue detectado. Iniciando control de posicion.")
+            else:
+                self.has_taken_off = True
+                self.get_logger().info("Despegue detectado. Iniciando control de posicion.")
 
         # Capturar la posición actual como meta (Hover automático) si aún no hemos recibido un objetivo manual
         if not self.target_received:

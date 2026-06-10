@@ -92,9 +92,15 @@ def test_gated_until_flying_even_above_takeoff_height(make_node):
 
 
 def test_publishes_once_flying(make_node):
-    """Open the gate when the driver reports 'flying' and z is high enough."""
+    """
+    Open the gate when the driver reports 'flying', regardless of altitude.
+
+    The Tello hovers at ~0.7 m after takeoff; if the controller also
+    required z > 0.8 the drone would drift without rc for many seconds.
+    The driver-confirmed state is authoritative.
+    """
     node = make_node(use_flight_state=True)
-    _set_pose(node, 0.0, 0.0, 1.5)
+    _set_pose(node, 0.0, 0.0, 0.6)
     _set_target(node, 1.0, 0.0, 2.0)
     node._flight_state_callback(_state_msg('flying'))
     _prime_dt(node)
@@ -132,6 +138,26 @@ def test_default_params_keep_z_gate_behavior(make_node):
     node.control_loop()
     node.control_loop()
     assert node.cmd_vel_pub.publish.called
+
+
+def test_stale_pose_sends_neutral(make_node):
+    """
+    Send neutral rc instead of controlling when odometry goes stale.
+
+    With OptiTrack down the pose freezes; commanding the PID on frozen
+    data made the drone descend blindly. Neutral rc lets the Tello hold
+    hover with its internal VIO until the pose feed recovers.
+    """
+    node = make_node()
+    _set_pose(node, 0.0, 0.0, 1.5)
+    _set_target(node, 1.0, 0.0, 2.0)
+    node.has_taken_off = True
+    now_s = node.get_clock().now().nanoseconds / 1e9
+    node._last_integrated_time = now_s - 1.0
+    _prime_dt(node)
+    node.control_loop()
+    twist = node.cmd_vel_pub.publish.call_args.args[0]
+    assert twist.linear.x == 0.0 and twist.linear.y == 0.0 and twist.linear.z == 0.0
 
 
 # ---------------------------------------------------------------------------
