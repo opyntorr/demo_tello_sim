@@ -89,9 +89,10 @@ class TelloPositionController(Node):
         self.vel_scale = self.get_parameter('velocity_scale').get_parameter_value().double_value
         
         # Memoria de estado para derivadas e integrales
-        self.prev_error_x = 0.0
-        self.prev_error_y = 0.0
-        self.prev_error_z = 0.0
+        # Posición previa para la derivada sobre medición
+        self.prev_pos_x = None
+        self.prev_pos_y = None
+        self.prev_pos_z = None
         
         self.integral_x = 0.0
         self.integral_y = 0.0
@@ -205,6 +206,7 @@ class TelloPositionController(Node):
             self.pose_stale = False
             self.integral_x = self.integral_y = self.integral_z = 0.0
             self.last_time = None
+            self.prev_pos_x = self.prev_pos_y = self.prev_pos_z = None
             self.get_logger().info("[ctrl] Pose recuperada — control reanudado")
 
         # Seguridad: con dron real, esperar a que el driver confirme que el
@@ -314,10 +316,17 @@ class TelloPositionController(Node):
             self.integral_y = max(min(self.integral_y, self.max_integral), -self.max_integral)
             self.integral_z = max(min(self.integral_z, self.max_integral), -self.max_integral)
 
-            # 3. Calcular Derivadas (D)
-            raw_dx = (error_x - self.prev_error_x) / dt
-            raw_dy = (error_y - self.prev_error_y) / dt
-            raw_dz = (error_z - self.prev_error_z) / dt
+            # 3. Calcular Derivadas (D) — sobre la MEDICIÓN, no sobre el error.
+            # Derivar el error produce un pico de ±saturación cada vez que el
+            # target salta (cambio de waypoint, modo seguridad): el escalón del
+            # setpoint entra entero a la derivada. Derivar la posición da el
+            # mismo amortiguamiento sin el golpe.
+            if self.prev_pos_x is None:
+                raw_dx = raw_dy = raw_dz = 0.0
+            else:
+                raw_dx = -(self.current_pose.x - self.prev_pos_x) / dt
+                raw_dy = -(self.current_pose.y - self.prev_pos_y) / dt
+                raw_dz = -(self.current_pose.z - self.prev_pos_z) / dt
 
             # Suavizar derivada (EMA) — alpha bajo para absorber spikes de sensores reales
             alpha_d = 0.2
@@ -364,9 +373,9 @@ class TelloPositionController(Node):
             self.get_logger().info("Posición objetivo alcanzada de forma estable", throttle_duration_sec=2.0)
             
         # Guardar estado para la siguiente iteración
-        self.prev_error_x = error_x
-        self.prev_error_y = error_y
-        self.prev_error_z = error_z
+        self.prev_pos_x = self.current_pose.x
+        self.prev_pos_y = self.current_pose.y
+        self.prev_pos_z = self.current_pose.z
         self.last_time = current_time
             
         # Escalar velocidades para el driver si es necesario

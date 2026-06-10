@@ -160,6 +160,32 @@ def test_stale_pose_sends_neutral(make_node):
     assert twist.linear.x == 0.0 and twist.linear.y == 0.0 and twist.linear.z == 0.0
 
 
+def test_no_derivative_kick_on_target_change(make_node):
+    """
+    Keep the command continuous when the target jumps.
+
+    Derivative-on-error slammed the output to saturation for a few
+    ticks on every waypoint change. With derivative-on-measurement a
+    stationary drone must get a command bounded by the P+I response to
+    the new error, never the ±max_vel kick.
+    """
+    node = make_node()
+    node.kd = 1.0  # exaggerate D so a kick would be obvious
+    node.has_taken_off = True
+    _set_pose(node, 0.0, 0.0, 2.0)
+    _set_target(node, 0.1, 0.0, 2.0)
+    for _ in range(3):
+        _prime_dt(node)
+        node.control_loop()
+    # Target jumps 1.4 m; the drone has not moved
+    _set_target(node, 1.5, 0.0, 2.0)
+    _prime_dt(node)
+    node.control_loop()
+    twist = node.cmd_vel_pub.publish.call_args.args[0]
+    expected_pi = node.kp * 1.5 + node.ki * node.integral_x
+    assert abs(twist.linear.x) <= expected_pi + 0.05
+
+
 # ---------------------------------------------------------------------------
 # Publish throttle
 # ---------------------------------------------------------------------------
