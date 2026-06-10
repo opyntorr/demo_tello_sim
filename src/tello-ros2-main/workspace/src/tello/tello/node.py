@@ -15,6 +15,7 @@ import yaml
 from djitellopy import Tello
 
 from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
 from tello_msg.msg import TelloStatus, TelloID, TelloWifiConfig
 from std_msgs.msg import Empty, UInt8, UInt8, Bool, String
 from sensor_msgs.msg import Image, Imu, BatteryState, Temperature, CameraInfo
@@ -72,9 +73,25 @@ class TelloNode():
 
         self.node.get_logger().info('Tello: Connected to drone')
 
+        # Flight state machine: 'ground' -> 'taking_off' -> 'flying' -> 'landing' -> 'ground'.
+        # RC control commands are only forwarded to the drone while 'flying'.
+        self.flight_state = 'ground'
+        self._state_lock = threading.Lock()
+
+        # Serializes djitellopy command-channel calls (takeoff/land/flip/queries).
+        # The Tello firmware cannot handle interleaved commands on the UDP
+        # command socket; an rc sent mid-takeoff can desync it permanently.
+        self._cmd_lock = threading.Lock()
+
+        # Timestamp of the last rc command forwarded (rate floor for /control)
+        self._last_rc_t = 0.0
+
         # Publishers and subscribers
         self.setup_publishers()
         self.setup_subscribers()
+
+        # Announce initial flight state (latched for late subscribers)
+        self._publish_flight_state()
 
         # Processing threads
         self.start_video_capture()
@@ -94,6 +111,14 @@ class TelloNode():
         self.pub_temperature = self.node.create_publisher(Temperature, 'temperature', 1)
         self.pub_odom = self.node.create_publisher(Odometry, 'odom', 1)
 
+        # Latched flight state so late-starting nodes get the current value
+        latched = QoSProfile(
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
+        self.pub_flight_state = self.node.create_publisher(String, 'flight_state', latched)
+
         # TF broadcaster
         if self.tf_pub:
             self.tf_broadcaster = tf2_ros.TransformBroadcaster(self.node)
@@ -106,6 +131,19 @@ class TelloNode():
         self.sub_control = self.node.create_subscription(Twist, 'control', self.cb_control, 1)
         self.sub_flip = self.node.create_subscription(String, 'flip', self.cb_flip, 1)
         self.sub_wifi_config = self.node.create_subscription(TelloWifiConfig, 'wifi_config', self.cb_wifi_config, 1)
+
+    # Publish the current flight state on the latched topic.
+    def _publish_flight_state(self):
+        msg = String()
+        msg.data = self.flight_state
+        self.pub_flight_state.publish(msg)
+
+    # Update the flight state and publish it.
+    def _set_state(self, state):
+        with self._state_lock:
+            self.flight_state = state
+        self._publish_flight_state()
+        self.node.get_logger().info(f'Tello: flight_state -> {state}')
 
     # Get the orientation of the drone as a quaternion
     def get_orientation_quaternion(self):
@@ -183,11 +221,19 @@ class TelloNode():
     # Start drone info thread
     def start_tello_status(self, rate=1.0/2.0):
         def status_loop():
+            last_state_pub = 0.0
             while True:
                 try:
                     self._publish_status_once()
                 except Exception as e:
                     self.node.get_logger().warn(f'Tello: error en hilo de status (se reintenta): {e}')
+                # Republish flight state at ~1 Hz as insurance for late subscribers
+                if time.time() - last_state_pub >= 1.0:
+                    last_state_pub = time.time()
+                    try:
+                        self._publish_flight_state()
+                    except Exception:
+                        pass
                 time.sleep(rate)
 
         thread = threading.Thread(target=status_loop, daemon=True)
@@ -241,16 +287,26 @@ class TelloNode():
             msg.lowest_temperature = self.tello.get_lowest_temperature()
             msg.temperature = self.tello.get_temperature()
 
-            msg.wifi_snr = self.tello.query_wifi_signal_noise_ratio()
+            # query_* talks on the UDP command socket; never interleave it with
+            # an in-flight takeoff/land command — skip the field if busy.
+            if self._cmd_lock.acquire(blocking=False):
+                try:
+                    msg.wifi_snr = self.tello.query_wifi_signal_noise_ratio()
+                finally:
+                    self._cmd_lock.release()
 
             self.pub_status.publish(msg)
 
         # Tello ID
         if self.pub_id.get_subscription_count() > 0:
-            msg = TelloID()
-            msg.sdk_version = self.tello.query_sdk_version()
-            msg.serial_number = self.tello.query_serial_number()
-            self.pub_id.publish(msg)
+            if self._cmd_lock.acquire(blocking=False):
+                try:
+                    msg = TelloID()
+                    msg.sdk_version = self.tello.query_sdk_version()
+                    msg.serial_number = self.tello.query_serial_number()
+                    self.pub_id.publish(msg)
+                finally:
+                    self._cmd_lock.release()
 
         # Camera info
         if self.pub_camera_info.get_subscription_count() > 0:
@@ -300,36 +356,101 @@ class TelloNode():
         rclpy.shutdown()
 
     # Stop all movement in the drone
+    #
+    # Deliberately bypasses _cmd_lock: the kill switch must never queue behind
+    # a blocked takeoff/land command.
     def cb_emergency(self, msg):
         self.tello.emergency()
+        self._set_state('ground')
 
     # Drone takeoff message control
+    #
+    # Runs the blocking djitellopy takeoff in a worker thread so the executor
+    # keeps processing callbacks. RC control stays gated off ('taking_off')
+    # until takeoff completes plus a short stabilization grace period.
     def cb_takeoff(self, msg):
-        self.tello.takeoff()
+        if self.flight_state != 'ground':
+            self.node.get_logger().warn(f'Tello: takeoff ignorado (flight_state={self.flight_state})')
+            return
+        self._set_state('taking_off')
+
+        def takeoff_worker():
+            with self._cmd_lock:
+                try:
+                    self.tello.takeoff()
+                except Exception as e:
+                    self.node.get_logger().error(f'Tello: takeoff fallido: {e}')
+                    self._set_state('ground')
+                    return
+                # Neutral rc clears any stale stick state before control starts
+                self.tello.send_rc_control(0, 0, 0, 0)
+            time.sleep(1.0)  # grace: let the firmware stabilize after takeoff
+            # If /land arrived meanwhile (state 'landing'), do not enable control
+            if self.flight_state == 'taking_off':
+                self._set_state('flying')
+
+        threading.Thread(target=takeoff_worker, daemon=True).start()
 
     # Land the drone message callback
+    #
+    # State flips to 'landing' immediately so rc commands are dropped from this
+    # instant; the blocking land() runs in a worker thread.
     def cb_land(self, msg):
-        self.tello.land()
+        if self.flight_state in ('ground', 'landing'):
+            self.node.get_logger().warn(f'Tello: land ignorado (flight_state={self.flight_state})')
+            return
+        self._set_state('landing')
+
+        def land_worker():
+            with self._cmd_lock:
+                try:
+                    self.tello.land()
+                except Exception as e:
+                    self.node.get_logger().error(f'Tello: land fallido: {e}')
+            self._set_state('ground')
+
+        threading.Thread(target=land_worker, daemon=True).start()
 
     # Control messages received use to control the drone "analogically"
     #
     # This method of controls allow for more precision in the drone control.
     #
     # Receives the linear and angular velocities to be applied from -100 to 100.
+    # Commands are dropped unless the drone is in 'flying' state, capped at
+    # 25 Hz, and never wait on the command lock (dropping an rc is always safe:
+    # the next one arrives within tens of milliseconds).
     def cb_control(self, msg):
-        self.tello.send_rc_control(int(msg.linear.x), int(msg.linear.y), int(msg.linear.z), int(msg.angular.z))
+        if self.flight_state != 'flying':
+            self.node.get_logger().info(
+                f'Tello: rc descartado (flight_state={self.flight_state})',
+                throttle_duration_sec=2.0)
+            return
+        now = time.time()
+        if now - self._last_rc_t < 0.04:
+            return
+        if not self._cmd_lock.acquire(blocking=False):
+            self.node.get_logger().warn(
+                'Tello: rc descartado (comando en curso)', throttle_duration_sec=2.0)
+            return
+        try:
+            self._last_rc_t = now
+            self.tello.send_rc_control(int(msg.linear.x), int(msg.linear.y), int(msg.linear.z), int(msg.angular.z))
+        finally:
+            self._cmd_lock.release()
 
     # Configure the wifi credential that should be used by the drone.
     #
     # The drone will be restarted after the credentials are changed.
     def cb_wifi_config(self, msg):
-        self.tello.set_wifi_credentials(msg.ssid, msg.password)
-    
+        with self._cmd_lock:
+            self.tello.set_wifi_credentials(msg.ssid, msg.password)
+
     # Perform a drone flip in a direction specified.
-    # 
+    #
     # Directions can be "r" for right, "l" for left, "f" for forward or "b" for backward.
     def cb_flip(self, msg):
-        self.tello.flip(msg.data)
+        with self._cmd_lock:
+            self.tello.flip(msg.data)
 
 # Convert a rotation from euler to quaternion.
 def euler_to_quaternion(r):
@@ -363,7 +484,7 @@ def main(args=None):
 
     rclpy.spin(node)
 
-    drone.cb_shutdown()
+    drone.tello.end()
     node.destroy_node()
     rclpy.shutdown()
 
