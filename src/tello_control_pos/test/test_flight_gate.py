@@ -183,6 +183,29 @@ def test_ki_z_only_boosts_vertical_axis(make_node):
     assert abs(twist.linear.z) > abs(twist.linear.x) * 3
 
 
+def test_integral_frozen_far_from_target(make_node):
+    """
+    Accumulate integral only inside the integral zone.
+
+    Winding up during a long transit makes the drone arrive carrying a
+    residual push that overshoots the target. Far from the target the
+    integrator must stay frozen; near it, it must accumulate.
+    """
+    node = make_node()
+    node.has_taken_off = True
+    _set_pose(node, 0.0, 0.0, 2.0)
+    _set_target(node, 1.5, 0.0, 2.0)  # 1.5 m away: outside the 0.5 m zone
+    for _ in range(5):
+        _prime_dt(node)
+        node.control_loop()
+    assert node.integral_x == 0.0
+    _set_target(node, 0.3, 0.0, 2.0)  # inside the zone
+    for _ in range(5):
+        _prime_dt(node)
+        node.control_loop()
+    assert node.integral_x > 0.0
+
+
 def test_no_derivative_kick_on_target_change(make_node):
     """
     Keep the command continuous when the target jumps.

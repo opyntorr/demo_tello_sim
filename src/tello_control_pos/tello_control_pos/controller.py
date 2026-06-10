@@ -72,6 +72,10 @@ class TelloPositionController(Node):
         self.declare_parameter('ki_z', 0.0)
         ki_z = self.get_parameter('ki_z').get_parameter_value().double_value
         self.ki_z = ki_z if ki_z > 0.0 else self.ki
+
+        # Radio alrededor del objetivo dentro del cual se acumula la integral
+        self.declare_parameter('integral_zone', 0.5)
+        self.integral_zone = self.get_parameter('integral_zone').get_parameter_value().double_value
         
         # Límites de saturación
         self.max_vel = 0.6          # Velocidad máxima normal
@@ -313,10 +317,18 @@ class TelloPositionController(Node):
         # En modo seguridad NO aplica: fuera de la zona siempre se comanda el retorno.
         if distance > 0.15 or outside:
 
-            # 2. Calcular Integrales (I) y aplicar Anti-windup
-            self.integral_x += error_x * dt
-            self.integral_y += error_y * dt
-            self.integral_z += error_z * dt
+            # 2. Calcular Integrales (I) — integración condicional: solo se
+            # acumula cerca del objetivo. Integrar durante un tránsito largo
+            # satura el integrador y el dron llega al objetivo arrastrando un
+            # empuje residual que tarda segundos en deshacerse (overshoot,
+            # rebote contra la zona segura). Lejos del objetivo el término P
+            # ya manda; la I solo debe cancelar el error estacionario de hover.
+            if abs(error_x) < self.integral_zone:
+                self.integral_x += error_x * dt
+            if abs(error_y) < self.integral_zone:
+                self.integral_y += error_y * dt
+            if abs(error_z) < self.integral_zone:
+                self.integral_z += error_z * dt
 
             self.integral_x = max(min(self.integral_x, self.max_integral), -self.max_integral)
             self.integral_y = max(min(self.integral_y, self.max_integral), -self.max_integral)
