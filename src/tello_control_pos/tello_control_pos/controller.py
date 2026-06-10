@@ -66,6 +66,12 @@ class TelloPositionController(Node):
         self.kp = self.get_parameter('kp').get_parameter_value().double_value
         self.ki = self.get_parameter('ki').get_parameter_value().double_value
         self.kd = self.get_parameter('kd').get_parameter_value().double_value
+
+        # Integral propio para Z: el eje vertical pelea contra la gravedad y
+        # arrastra un error estacionario que x/y no tienen. 0.0 = usar ki.
+        self.declare_parameter('ki_z', 0.0)
+        ki_z = self.get_parameter('ki_z').get_parameter_value().double_value
+        self.ki_z = ki_z if ki_z > 0.0 else self.ki
         
         # Límites de saturación
         self.max_vel = 0.6          # Velocidad máxima normal
@@ -342,7 +348,7 @@ class TelloPositionController(Node):
 
             i_x = self.ki * self.integral_x
             i_y = self.ki * self.integral_y
-            i_z = self.ki * self.integral_z
+            i_z = self.ki_z * self.integral_z
 
             d_x = self.kd * self.filtered_dx
             d_y = self.kd * self.filtered_dy

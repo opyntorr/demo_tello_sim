@@ -160,6 +160,29 @@ def test_stale_pose_sends_neutral(make_node):
     assert twist.linear.x == 0.0 and twist.linear.y == 0.0 and twist.linear.z == 0.0
 
 
+def test_ki_z_only_boosts_vertical_axis(make_node):
+    """
+    Apply the stronger z integral without touching x/y.
+
+    With equal accumulated error on all axes, the commanded z velocity
+    must scale with ki_z while x keeps scaling with ki.
+    """
+    node = make_node()
+    node.ki = 0.1
+    node.ki_z = 0.5
+    node.kp = 0.0
+    node.kd = 0.0
+    node.has_taken_off = True
+    _set_pose(node, 0.0, 0.0, 1.5)
+    _set_target(node, 0.5, 0.0, 2.0)
+    node.integral_x = 1.0
+    node.integral_z = 1.0
+    _prime_dt(node)
+    node.control_loop()
+    twist = node.cmd_vel_pub.publish.call_args.args[0]
+    assert abs(twist.linear.z) > abs(twist.linear.x) * 3
+
+
 def test_no_derivative_kick_on_target_change(make_node):
     """
     Keep the command continuous when the target jumps.
