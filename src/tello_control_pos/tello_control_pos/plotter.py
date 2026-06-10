@@ -281,7 +281,14 @@ class TelloPlotter(Node):
                 pass
 
     def exportar_datos(self):
-        dir_path = "/ros2_ws/src/tello_control_pos/tello_control_pos/"
+        # Carpeta de salida robusta: variable de entorno si existe, si no la
+        # carpeta del propio módulo (resuelve el symlink de --symlink-install al
+        # source, escribible tanto dentro del Docker como en una instalación
+        # nativa). Evita la ruta fija /ros2_ws que solo existe en el contenedor.
+        dir_path = os.environ.get(
+            'TELLO_REPORT_DIR',
+            os.path.dirname(os.path.realpath(__file__)),
+        )
         if not os.path.exists(dir_path):
             os.makedirs(dir_path, exist_ok=True)
             
