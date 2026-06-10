@@ -330,22 +330,36 @@ class TelloNode():
         self.bridge = CvBridge()
 
         def video_capture_thread():
-            frame_read = self.tello.get_frame_read()
-
+            # Un fallo del stream (av.open timeout, stream zombie de una sesión
+            # anterior) no debe matar el hilo: /image_raw es requisito de la
+            # misión. Se reintenta con streamoff/streamon.
             while True:
-                # Get frame from drone
-                frame = frame_read.frame
+                try:
+                    frame_read = self.tello.get_frame_read()
+                    while True:
+                        frame = frame_read.frame
+                        if frame is None:
+                            time.sleep(rate)
+                            continue
 
-                # Publish opencv frame using CV bridge
-                msg = self.bridge.cv2_to_imgmsg(numpy.array(frame), 'bgr8')
-                msg.header.frame_id = self.tf_drone
-                self.pub_image_raw.publish(msg)
+                        # Publish opencv frame using CV bridge
+                        msg = self.bridge.cv2_to_imgmsg(numpy.array(frame), 'bgr8')
+                        msg.header.frame_id = self.tf_drone
+                        self.pub_image_raw.publish(msg)
 
-                time.sleep(rate)
-                
+                        time.sleep(rate)
+                except Exception as e:
+                    self.node.get_logger().warn(f'Tello: video caído, reiniciando stream: {e}')
+                    try:
+                        with self._cmd_lock:
+                            self.tello.streamoff()
+                            self.tello.streamon()
+                    except Exception as e2:
+                        self.node.get_logger().warn(f'Tello: streamoff/streamon falló (se reintenta): {e2}')
+                    time.sleep(2.0)
 
         # We need to run the recorder in a seperate thread, otherwise blocking options would prevent frames from getting added to the video
-        thread = threading.Thread(target=video_capture_thread)
+        thread = threading.Thread(target=video_capture_thread, daemon=True)
         thread.start()
         return thread
 
