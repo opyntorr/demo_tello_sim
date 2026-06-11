@@ -2,9 +2,10 @@ import rclpy
 from rclpy.node import Node
 from geometry_msgs.msg import Twist, Point, Quaternion, Vector3Stamped
 from nav_msgs.msg import Odometry
-from std_msgs.msg import Empty, Float64
+from std_msgs.msg import Empty, Float64, String
 import math
 from rclpy.signals import SignalHandlerOptions
+from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
 
 class TelloPositionController(Node):
     def __init__(self):
@@ -28,13 +29,35 @@ class TelloPositionController(Node):
         self._dbg_dt_pub   = self.create_publisher(Float64,        '/debug/ctrl/dt',       10)
 
         self.active = True
-        
+
         # Posición objetivo inicializada en None (esperando comando)
         self.target_x = None
         self.target_y = None
         self.target_z = None
         self.target_received = False
         self.has_taken_off = False
+
+        # Gate explícito por estado de vuelo del driver (dron real).
+        # Por defecto desactivado: en simulación /flight_state no existe y el
+        # gate por altura (z > 0.8) sigue funcionando igual que siempre.
+        self.declare_parameter('use_flight_state', False)
+        self.use_flight_state = self.get_parameter('use_flight_state').get_parameter_value().bool_value
+        self.flight_state = 'unknown'
+        if self.use_flight_state:
+            latched = QoSProfile(
+                depth=1,
+                reliability=ReliabilityPolicy.RELIABLE,
+                durability=DurabilityPolicy.TRANSIENT_LOCAL,
+            )
+            self.flight_state_sub = self.create_subscription(
+                String, '/flight_state', self._flight_state_callback, latched)
+
+        # Frecuencia de publicación de cmd_vel (Hz). 0.0 = publicar en cada
+        # tick del lazo (comportamiento original / simulación). El Tello real
+        # tolera ~10-20 Hz de comandos rc; 100 Hz lo satura.
+        self.declare_parameter('cmd_pub_rate', 0.0)
+        self.cmd_pub_rate = self.get_parameter('cmd_pub_rate').get_parameter_value().double_value
+        self._last_cmd_pub_t = None
         
         # Ganancias del controlador PID (Configurables)
         self.declare_parameter('kp', 2.5)
@@ -43,6 +66,16 @@ class TelloPositionController(Node):
         self.kp = self.get_parameter('kp').get_parameter_value().double_value
         self.ki = self.get_parameter('ki').get_parameter_value().double_value
         self.kd = self.get_parameter('kd').get_parameter_value().double_value
+
+        # Integral propio para Z: el eje vertical pelea contra la gravedad y
+        # arrastra un error estacionario que x/y no tienen. 0.0 = usar ki.
+        self.declare_parameter('ki_z', 0.0)
+        ki_z = self.get_parameter('ki_z').get_parameter_value().double_value
+        self.ki_z = ki_z if ki_z > 0.0 else self.ki
+
+        # Radio alrededor del objetivo dentro del cual se acumula la integral
+        self.declare_parameter('integral_zone', 0.5)
+        self.integral_zone = self.get_parameter('integral_zone').get_parameter_value().double_value
         
         # Límites de saturación
         self.max_vel = 0.6          # Velocidad máxima normal
@@ -57,15 +90,19 @@ class TelloPositionController(Node):
         self.safety_margin = 0.3    # el retorno apunta este margen DENTRO de la zona
 
         self.in_safety_mode = False
-        
+        self.pose_stale = False
+        # Edad máxima de /odometry/filtered antes de dejar de comandar a ciegas
+        self.pose_stale_timeout = 0.5
+
         # Escala de velocidad (1.0 para Gazebo, 100.0 para Tello real)
         self.declare_parameter('velocity_scale', 1.0)
         self.vel_scale = self.get_parameter('velocity_scale').get_parameter_value().double_value
         
         # Memoria de estado para derivadas e integrales
-        self.prev_error_x = 0.0
-        self.prev_error_y = 0.0
-        self.prev_error_z = 0.0
+        # Posición previa para la derivada sobre medición
+        self.prev_pos_x = None
+        self.prev_pos_y = None
+        self.prev_pos_z = None
         
         self.integral_x = 0.0
         self.integral_y = 0.0
@@ -104,6 +141,22 @@ class TelloPositionController(Node):
         msg.vector.y = float(y)
         msg.vector.z = float(z)
         pub.publish(msg)
+
+    def _flight_state_callback(self, msg):
+        """
+        Track the driver-reported flight state.
+
+        Control is only allowed while the state is ``flying``. When the
+        drone leaves that state (landing, emergency, ground) the controller
+        silences itself and sends one neutral Twist, mirroring
+        ``_safety_stop``.
+        """
+        prev = self.flight_state
+        self.flight_state = msg.data
+        if prev == 'flying' and msg.data != 'flying':
+            self.active = False
+            self.cmd_vel_pub.publish(Twist())
+            self.get_logger().warn(f"flight_state='{msg.data}' — controlador silenciado")
 
     def _safety_stop(self, msg):
         self.active = False
@@ -146,14 +199,50 @@ class TelloPositionController(Node):
             return
             
         current_time = self.get_clock().now()
-            
-        # Seguridad: no controlar hasta que el dron haya superado la altura de despegue
+
+        # Failsafe: pose congelada (OptiTrack caído) → no controlar a ciegas.
+        # Se manda rc neutro para que el Tello mantenga hover con su VIO
+        # interno en vez de seguir integrando un error sobre datos viejos.
+        now_s = current_time.nanoseconds / 1e9
+        if (self._last_integrated_time > 0.0
+                and now_s - self._last_integrated_time > self.pose_stale_timeout):
+            if not self.pose_stale:
+                self.pose_stale = True
+                self.get_logger().warn(
+                    "[ctrl] POSE CONGELADA — rc neutro hasta recuperar /odometry/filtered")
+            self.cmd_vel_pub.publish(Twist())
+            return
+        if self.pose_stale:
+            self.pose_stale = False
+            self.integral_x = self.integral_y = self.integral_z = 0.0
+            self.last_time = None
+            self.prev_pos_x = self.prev_pos_y = self.prev_pos_z = None
+            self.get_logger().info("[ctrl] Pose recuperada — control reanudado")
+
+        # Seguridad: con dron real, esperar a que el driver confirme que el
+        # despegue terminó ('flying'). Mandar rc durante el takeoff desincroniza
+        # el firmware del Tello y deja de aceptar comandos.
+        if self.use_flight_state and self.flight_state != 'flying':
+            self.get_logger().info(
+                f"Esperando flight_state='flying' (actual: '{self.flight_state}')...",
+                throttle_duration_sec=2.0)
+            return
+
+        # Seguridad: no controlar hasta que el dron haya despegado.
+        # Con flight_state el driver ya confirmó el despegue ('flying' llega
+        # ~1 s tras el 'ok' del firmware) — esperar además z>0.8 dejaba al
+        # dron en hover sin rc >10 s (despega a ~0.7 m) y derivaba hasta
+        # chocar. Sin flight_state (sim) se mantiene el umbral de altura.
         if not self.has_taken_off:
-            if self.current_pose.z < 0.8:
+            if self.use_flight_state:
+                self.has_taken_off = True
+                self.get_logger().info("Driver confirma vuelo. Iniciando control de posicion.")
+            elif self.current_pose.z < 0.8:
                 self.get_logger().info("Esperando despegue (Z < 0.8m)...", throttle_duration_sec=2.0)
                 return
-            self.has_taken_off = True
-            self.get_logger().info("Despegue detectado. Iniciando control de posicion.")
+            else:
+                self.has_taken_off = True
+                self.get_logger().info("Despegue detectado. Iniciando control de posicion.")
 
         # Capturar la posición actual como meta (Hover automático) si aún no hemos recibido un objetivo manual
         if not self.target_received:
@@ -228,19 +317,34 @@ class TelloPositionController(Node):
         # En modo seguridad NO aplica: fuera de la zona siempre se comanda el retorno.
         if distance > 0.15 or outside:
 
-            # 2. Calcular Integrales (I) y aplicar Anti-windup
-            self.integral_x += error_x * dt
-            self.integral_y += error_y * dt
-            self.integral_z += error_z * dt
+            # 2. Calcular Integrales (I) — integración condicional: solo se
+            # acumula cerca del objetivo. Integrar durante un tránsito largo
+            # satura el integrador y el dron llega al objetivo arrastrando un
+            # empuje residual que tarda segundos en deshacerse (overshoot,
+            # rebote contra la zona segura). Lejos del objetivo el término P
+            # ya manda; la I solo debe cancelar el error estacionario de hover.
+            if abs(error_x) < self.integral_zone:
+                self.integral_x += error_x * dt
+            if abs(error_y) < self.integral_zone:
+                self.integral_y += error_y * dt
+            if abs(error_z) < self.integral_zone:
+                self.integral_z += error_z * dt
 
             self.integral_x = max(min(self.integral_x, self.max_integral), -self.max_integral)
             self.integral_y = max(min(self.integral_y, self.max_integral), -self.max_integral)
             self.integral_z = max(min(self.integral_z, self.max_integral), -self.max_integral)
 
-            # 3. Calcular Derivadas (D)
-            raw_dx = (error_x - self.prev_error_x) / dt
-            raw_dy = (error_y - self.prev_error_y) / dt
-            raw_dz = (error_z - self.prev_error_z) / dt
+            # 3. Calcular Derivadas (D) — sobre la MEDICIÓN, no sobre el error.
+            # Derivar el error produce un pico de ±saturación cada vez que el
+            # target salta (cambio de waypoint, modo seguridad): el escalón del
+            # setpoint entra entero a la derivada. Derivar la posición da el
+            # mismo amortiguamiento sin el golpe.
+            if self.prev_pos_x is None:
+                raw_dx = raw_dy = raw_dz = 0.0
+            else:
+                raw_dx = -(self.current_pose.x - self.prev_pos_x) / dt
+                raw_dy = -(self.current_pose.y - self.prev_pos_y) / dt
+                raw_dz = -(self.current_pose.z - self.prev_pos_z) / dt
 
             # Suavizar derivada (EMA) — alpha bajo para absorber spikes de sensores reales
             alpha_d = 0.2
@@ -256,7 +360,7 @@ class TelloPositionController(Node):
 
             i_x = self.ki * self.integral_x
             i_y = self.ki * self.integral_y
-            i_z = self.ki * self.integral_z
+            i_z = self.ki_z * self.integral_z
 
             d_x = self.kd * self.filtered_dx
             d_y = self.kd * self.filtered_dy
@@ -287,9 +391,9 @@ class TelloPositionController(Node):
             self.get_logger().info("Posición objetivo alcanzada de forma estable", throttle_duration_sec=2.0)
             
         # Guardar estado para la siguiente iteración
-        self.prev_error_x = error_x
-        self.prev_error_y = error_y
-        self.prev_error_z = error_z
+        self.prev_pos_x = self.current_pose.x
+        self.prev_pos_y = self.current_pose.y
+        self.prev_pos_z = self.current_pose.z
         self.last_time = current_time
             
         # Escalar velocidades para el driver si es necesario
@@ -297,8 +401,18 @@ class TelloPositionController(Node):
         twist.linear.y *= self.vel_scale
         twist.linear.z *= self.vel_scale
 
-        # Publicar el comando de velocidad
-        self.cmd_vel_pub.publish(twist)
+        # Publicar el comando de velocidad. Con cmd_pub_rate > 0 se limita la
+        # frecuencia hacia el driver (el PID sigue corriendo a 100 Hz; solo se
+        # reduce el ritmo de envío al Tello real).
+        publish_cmd = True
+        if self.cmd_pub_rate > 0.0:
+            now_s = current_time.nanoseconds / 1e9
+            if self._last_cmd_pub_t is not None and now_s - self._last_cmd_pub_t < 1.0 / self.cmd_pub_rate:
+                publish_cmd = False
+            else:
+                self._last_cmd_pub_t = now_s
+        if publish_cmd:
+            self.cmd_vel_pub.publish(twist)
 
         # --- Publicar diagnósticos (PlotJuggler) ---
         now_stamp = self.get_clock().now().to_msg()
